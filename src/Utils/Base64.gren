@@ -1,8 +1,8 @@
-module Utils.Base64 exposing ( encodeBytes )
+module Utils.Base64 exposing ( encodeBytes, encodeBytesForUrl )
 
 {-| Base64 encoding helpers.
 
-@docs encodeBytes
+@docs encodeBytes, encodeBytesForUrl
 
 -}
 
@@ -16,3 +16,13 @@ encodeBytes : Bytes -> String
 encodeBytes bytes =
     Base64.Encode.bytes bytes
         |> Base64.Encode.encode
+
+
+{-| Encode bytes as unpadded base64url (RFC 4648, section 5).
+-}
+encodeBytesForUrl : Bytes -> String
+encodeBytesForUrl bytes =
+    encodeBytes bytes
+        |> String.replace "+" "-"
+        |> String.replace "/" "_"
+        |> String.replace "=" ""

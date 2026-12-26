@@ -9,6 +9,7 @@ import Init
 import Node
 import Task exposing ( Task )
 import Test.Runner.Effectful exposing ( await, concat, initialize, run )
+import Tests.Sqlite.Auth.Link
 import Tests.Sqlite.Auth.Password.PhcString
 import Tests.Sqlite.Auth.Password
 import Tests.Sqlite.Auth.Session
@@ -32,6 +33,7 @@ main =
                             , Tests.Sqlite.Auth.Password.tests fsPermission secureContext
                             , Tests.Sqlite.Auth.Username.tests fsPermission secureContext
                             , Tests.Sqlite.Auth.Session.tests fsPermission secureContext
+                            , Tests.Sqlite.Auth.Link.tests fsPermission secureContext
                             ]
                     )
             )
@@ -46,6 +48,7 @@ removeTestDatabases fsPermission =
     , "test-sqlite-auth-username.sqlite"
     , "test-sqlite-auth-password.sqlite"
     , "test-sqlite-auth-session.sqlite"
+    , "test-sqlite-auth-link.sqlite"
     ]
         |> Array.map
             (\name ->

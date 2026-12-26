@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0
+
+- Add `Sqlite.Auth.Link` for signing in with a random link token instead of a
+  username and password.
+
 ## 1.0.1
 
 - No changes

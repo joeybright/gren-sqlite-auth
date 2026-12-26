@@ -1,0 +1,176 @@
+module Sqlite.Auth.Link exposing
+    ( migrationV1
+    , issue
+    , verify
+    )
+
+{-| Issue and verify sign-in links.
+
+A link lets someone sign in as a user without a username or password. The link
+carries a random token, and holding that token is the only proof required. The
+raw token is returned once, when the link is issued. Only its SHA-256 hash is
+stored, so a stolen database cannot be used to rebuild the links.
+
+Anyone who receives a forwarded link can use it. Only use links for access that
+is safe to share this way.
+
+## What this module does not do
+
+Links do not expire on their own, and using one does not consume it. Decide
+whether the user may still sign in **before** calling
+[`Sqlite.Auth.Session.issue`](Sqlite.Auth.Session#issue), and check it again on
+each request if access must end while a session is live.
+
+This module does not build the URL. Avoid signing someone in on a `GET`
+request: link previews and security scanners open links too. Show a page with a
+button, and verify the token when the form is posted.
+
+## Migrations
+
+All migrations are meant to be plug-and-play with the `gren-sqlite-migrate`
+package:
+
+    Sqlite.Migrate.migrate database
+        { secureContext = secureContext }
+        (Sqlite.Auth.Link.migrationV1 ++ yourOtherMigrations)
+
+If you are using a different method of migration, the individual SQL statements
+can be extracted from each migration's `statements` field.
+
+@docs migrationV1
+
+## Working with links
+
+@docs issue
+
+@docs verify
+
+-}
+
+import Bytes
+import Crypto
+import Sqlite
+import Sqlite.Auth.Internal as Internal
+import Sqlite.Auth.User as User
+import Sqlite.Decode
+import Sqlite.Decode.Row
+import Sqlite.Encode
+import Sqlite.Encode.Row
+import Task exposing ( Task )
+import Utils.Base64
+import Utils.Crypto
+import Utils.Time
+
+
+{-| Initial migration required for functions in this module to operate.
+
+    CREATE TABLE IF NOT EXISTS links (
+        link_token TEXT PRIMARY KEY NOT NULL,
+        user_id TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+- `link_token` is the primary key and stores the SHA-256 hash of the token.
+- `user_id` references the users (in the [`Sqlite.Auth.User`](Sqlite.Auth.User)
+module) and is `UNIQUE`, so a user has at most one link.
+- `created_at` is a posix timestamp.
+-}
+migrationV1 : { name : String, statements : Array String }
+migrationV1 =
+    { name = "`Sqlite.Auth.Link.migrationV1` - Add links table"
+    , statements =
+        [ addLinksTableMigrationSQL
+        ]
+    }
+
+
+{-|-}
+addLinksTableMigrationSQL : String
+addLinksTableMigrationSQL =
+    """
+    CREATE TABLE IF NOT EXISTS links (
+        link_token TEXT PRIMARY KEY NOT NULL,
+        user_id TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    """
+
+
+{-| Issue the link for a user and return its raw token exactly once.
+
+The token is 32 random bytes as unpadded base64url, so it is always 43
+characters of `A-Z`, `a-z`, `0-9`, `-` and `_`. It can go in a URL path without
+further encoding.
+
+A user has at most one link. The task fails with a constraint error when the
+user already has one, leaving the existing link unchanged.
+-}
+issue : Sqlite.Database -> Crypto.SecureContext -> User.User -> Task Sqlite.Error { token : String }
+issue database secureContext user =
+    Crypto.getRandomUInt8Values 32
+        |> Task.andThen
+            (\tokenBytes ->
+                let
+                    token : String
+                    token =
+                        Utils.Base64.encodeBytesForUrl tokenBytes
+                in
+                hashToken secureContext token
+                    |> Task.andThen
+                        (\hashedToken ->
+                            Utils.Time.nowMillis
+                                |> Task.andThen
+                                    (\now ->
+                                        Sqlite.execute database
+                                            { statement =
+                                                """
+                                                INSERT INTO links (link_token, user_id, created_at)
+                                                VALUES (:link_token, :user_id, :created_at)
+                                                """
+                                            , parameters =
+                                                [ Sqlite.Encode.Row.column "link_token" (Sqlite.Encode.string hashedToken)
+                                                , Sqlite.Encode.Row.column "user_id" (Sqlite.Encode.string (User.id user))
+                                                , Sqlite.Encode.Row.column "created_at" (Sqlite.Encode.int now)
+                                                ]
+                                            }
+                                    )
+                        )
+                    |> Task.map (\_ -> { token = token })
+            )
+
+
+{-| Check a presented token. Succeeds with the [`Verified`](Sqlite.Auth.User#Verified)
+user the link belongs to, or `Nothing` when no link has this token.
+
+The link stays valid afterwards. This does not start a session, so you can also
+use it to find out whose link was opened.
+-}
+verify : Sqlite.Database -> Crypto.SecureContext -> { token : String } -> Task Sqlite.Error (Maybe User.Verified)
+verify database secureContext { token } =
+    hashToken secureContext token
+        |> Task.andThen
+            (\hashedToken ->
+                Sqlite.getMaybeOne database
+                    { query =
+                        """
+                        SELECT user_id
+                        FROM links
+                        WHERE link_token = :link_token
+                        """
+                    , parameters =
+                        [ Sqlite.Encode.Row.column "link_token" (Sqlite.Encode.string hashedToken)
+                        ]
+                    , rowDecoder =
+                        Sqlite.Decode.Row.column "user_id" Sqlite.Decode.string <| \userId ->
+                            Sqlite.Decode.Row.succeed (Internal.Verified { userId = userId })
+                    }
+            )
+
+
+{-| The form a token is stored and looked up in.
+-}
+hashToken : Crypto.SecureContext -> String -> Task x String
+hashToken secureContext token =
+    Utils.Crypto.digestAsBase64 secureContext Crypto.Sha256 (Bytes.fromString token)

@@ -1,0 +1,134 @@
+module Tests.Sqlite.Auth.Link exposing ( tests )
+
+{-|-}
+
+import Char
+import Crypto
+import Expect
+import FileSystem
+import FileSystem.Path
+import Sqlite
+import Sqlite.Auth.Link as Link
+import Sqlite.Auth.Session as Session
+import Sqlite.Auth.User as User
+import Sqlite.Decode
+import Sqlite.Decode.Row
+import Sqlite.Encode
+import Sqlite.Encode.Row
+import Sqlite.Migrate
+import Task exposing ( Task )
+import Test
+import Test.Runner.Effectful exposing ( await, awaitError, concat, test )
+
+
+{-|-}
+tests : FileSystem.Permission -> Crypto.SecureContext -> Test.Runner.Effectful.Test
+tests fsPermission secureContext =
+    await
+        "Open the on-disk test database (Sqlite.Auth.Link)"
+        (Sqlite.open fsPermission Sqlite.defaultOptions (Sqlite.File (FileSystem.Path.fromPosixString "test-sqlite-auth-link.sqlite")))
+        (\database ->
+            await
+                "Apply migrations (Sqlite.Auth.Link)"
+                (Sqlite.Migrate.migrate database
+                    { secureContext = secureContext }
+                    [ User.migrationV1, Session.migrationV1, Link.migrationV1 ]
+                )
+                (\_ ->
+                    concat
+                        [ issueAndVerifyTests database secureContext
+                        , unknownTokenTests database secureContext
+                        , oneLinkPerUserTests database secureContext
+                        , deletedUserTests database secureContext
+                        ]
+                )
+        )
+
+
+{-|-}
+issueAndVerifyTests : Sqlite.Database -> Crypto.SecureContext -> Test.Runner.Effectful.Test
+issueAndVerifyTests database secureContext =
+    await "Create a user to link" (User.new database secureContext) <| \user ->
+    await "Issue the link" (Link.issue database secureContext user) <| \{ token } ->
+    await "Read the stored token" (storedTokens database (User.id user)) <| \stored ->
+    await "Verify the link" (Link.verify database secureContext { token = token }) <| \first ->
+    await "Verify the link again" (Link.verify database secureContext { token = token }) <| \second ->
+        concat
+            [ test "The token is 43 URL-safe characters" <| \_ ->
+                Expect.equal
+                    { length = 43, urlSafe = True }
+                    { length = String.count token
+                    , urlSafe = String.all (\char -> Char.isAlphaNum char || char == '-' || char == '_') token
+                    }
+            , test "One row is stored, and it is not the raw token" <| \_ ->
+                Expect.equal
+                    { rows = 1, holdsRawToken = False }
+                    { rows = Array.length stored, holdsRawToken = Array.member token stored }
+            , test "The link verifies as its user" <| \_ ->
+                Expect.equal (Just (User.id user)) (Maybe.map User.verifiedId first)
+            , test "Verifying does not consume the link" <| \_ ->
+                Expect.equal (Just (User.id user)) (Maybe.map User.verifiedId second)
+            , when first is
+                Just verified ->
+                    await "Issue a session from the link" (Session.issue database secureContext Session.defaultOptions verified) <| \issued ->
+                        test "The session belongs to the link's user" <| \_ ->
+                            Expect.equal (User.id user) issued.session.userId
+
+                Nothing ->
+                    test "The link must verify before a session can be issued" <| \_ ->
+                        Expect.fail "expected a verified user"
+            ]
+
+
+{-|-}
+unknownTokenTests : Sqlite.Database -> Crypto.SecureContext -> Test.Runner.Effectful.Test
+unknownTokenTests database secureContext =
+    await "Create a user for the unknown token checks" (User.new database secureContext) <| \user ->
+    await "Issue their link" (Link.issue database secureContext user) <| \{ token } ->
+    await "Read their stored hash" (storedTokens database (User.id user)) <| \stored ->
+    await "Verify an empty token" (Link.verify database secureContext { token = "" }) <| \empty ->
+    await "Verify a changed token" (Link.verify database secureContext { token = token ++ "A" }) <| \changed ->
+    await "Verify the stored hash itself" (Link.verify database secureContext { token = String.join "" stored }) <| \hash ->
+        test "Empty, changed, and hashed tokens match no link" <| \_ ->
+            Expect.equal [ Nothing, Nothing, Nothing ] (Array.map (Maybe.map User.verifiedId) [ empty, changed, hash ])
+
+
+{-|-}
+oneLinkPerUserTests : Sqlite.Database -> Crypto.SecureContext -> Test.Runner.Effectful.Test
+oneLinkPerUserTests database secureContext =
+    await "Create a user for the second link check" (User.new database secureContext) <| \user ->
+    await "Issue their first link" (Link.issue database secureContext user) <| \{ token } ->
+    awaitError "A second link for the same user fails" (Link.issue database secureContext user) <| \_ ->
+    await "Verify the first link after the failure" (Link.verify database secureContext { token = token }) <| \verified ->
+        test "The first link still works" <| \_ ->
+            Expect.equal (Just (User.id user)) (Maybe.map User.verifiedId verified)
+
+
+{-|-}
+deletedUserTests : Sqlite.Database -> Crypto.SecureContext -> Test.Runner.Effectful.Test
+deletedUserTests database secureContext =
+    await "Create a user to delete" (User.new database secureContext) <| \user ->
+    await "Issue a link for the user to delete" (Link.issue database secureContext user) <| \{ token } ->
+    await "Verify it to get a witness" (Link.verify database secureContext { token = token }) <| \maybeVerified ->
+        when maybeVerified is
+            Nothing ->
+                test "The link must verify before its user can be deleted" <| \_ ->
+                    Expect.fail "expected a verified user"
+
+            Just verified ->
+                await "Delete the user" (User.delete database verified) <| \_ ->
+                await "Verify the deleted user's link" (Link.verify database secureContext { token = token }) <| \afterDelete ->
+                    test "Deleting a user deletes their link" <| \_ ->
+                        Expect.equal Nothing (Maybe.map User.verifiedId afterDelete)
+
+
+{-|-}
+storedTokens : Sqlite.Database -> String -> Task Sqlite.Error (Array String)
+storedTokens database userId =
+    Sqlite.getAll database
+        { query = "SELECT link_token FROM links WHERE user_id = :user_id"
+        , parameters = [ Sqlite.Encode.Row.column "user_id" (Sqlite.Encode.string userId) ]
+        , rowDecoder =
+            Sqlite.Decode.Row.column "link_token" Sqlite.Decode.string <| \token ->
+                Sqlite.Decode.Row.succeed token
+        }
